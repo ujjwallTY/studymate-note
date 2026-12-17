@@ -366,13 +366,21 @@ async function geminiModels(key) {
 
 // stats.aiRequests counts every real generateContent request, including retries on other models
 async function askGemini(prompt, stats) {
-  if (AI_PROXY_URL) {           // the proxy holds the key and retries other models itself
-    const r = await fetchJson(AI_PROXY_URL, { method: "POST", headers: { "content-type": "application/json" },
-                                              body: JSON.stringify({ prompt }) }, "AI service");
-    if (stats) stats.aiRequests += r.attempts || 1;
-    return r.text;
+  if (AI_PROXY_URL && !proxyDown) {           // the proxy holds the key and retries other models itself
+    try {
+      const r = await fetchJson(AI_PROXY_URL, { method: "POST", headers: { "content-type": "application/json" },
+                                                body: JSON.stringify({ prompt }) }, "AI service");
+      if (stats) stats.aiRequests += r.attempts || 1;
+      return r.text;
+    } catch (e) {
+      // Static hosting (GitHub Pages) rejects POSTs: 403/404/405 or unreachable means
+      // there is no AI backend here. Fall through to the visitor's own key, if any.
+      if (!/HTTP (403|404|405)/.test(e.message) && !/could not be reached/.test(e.message)) throw e;
+      markProxyDown();
+    }
   }
   const key = getKey();
+  if (!key) throw new Error("No AI backend on this hosting and no Gemini key given.");
   const models = await geminiModels(key);
   let last;
   for (const model of models.slice(0, 4)) {       // free keys have separate limits per model
@@ -394,19 +402,31 @@ async function askGemini(prompt, stats) {
 
 async function writeNotes(name, text, stats) {
   if (!hasAI()) return simpleNotes(text);
-  const out = parseJson(await askGemini(
+  let out;
+  try {
+    out = parseJson(await askGemini(
     `Write 3 to 5 short study note bullet points about '${name}'. Use ONLY the source text below. ` +
     `Reply with a JSON list of strings and nothing else.\n\nSOURCE:\n${text}`, stats));
+  } catch (e) {
+    if (proxyDown && !getKey()) return simpleNotes(text);   // hosted without AI: degrade quietly
+    throw e;
+  }
   if (!Array.isArray(out) || !out.length) throw new Error("The AI returned no notes.");
   return out.map(String);
 }
 
 async function verifyNotes(name, old, text, stats) {
   if (!hasAI()) return { points: simpleVerify(old, text), method: "text" };
-  const out = parseJson(await askGemini(
+  let out;
+  try {
+    out = parseJson(await askGemini(
     `Study notes about '${name}':\n${JSON.stringify(old)}\n\nCurrent source text:\n${text}\n\n` +
     `If every note is still supported by the source, reply {"still_correct": true}. Otherwise reply ` +
     `{"still_correct": false, "notes": [3 to 5 corrected bullet points using ONLY the source]}. Reply with JSON only.`, stats));
+  } catch (e) {
+    if (proxyDown && !getKey()) return { points: simpleVerify(old, text), method: "text" };
+    throw e;
+  }
   if (out.still_correct) return { points: old, method: "ai" };
   if (!Array.isArray(out.notes) || !out.notes.length) throw new Error("The AI returned no notes.");
   return { points: out.notes.map(String), method: "ai" };
@@ -477,11 +497,25 @@ const store = {
   del(k) { try { localStorage.removeItem(k); } catch (e) {} }
 };
 // If you deploy worker.js (see README), paste its address here. Visitors then need no key at all.
-const AI_PROXY_URL = "/ai";
+// Relative ("ai") so it works both at a domain root (Cloudflare Pages) and under a sub-path.
+const AI_PROXY_URL = "ai";
+
+// Set when the hosting has no AI backend (e.g. GitHub Pages, where POST /ai is rejected).
+// The demo then falls back to plain-text notes and offers the visitor's own Gemini key,
+// instead of showing an AI error on every topic and failing every re-check.
+let proxyDown = false;
+function markProxyDown() {
+  if (proxyDown) return;
+  proxyDown = true;
+  const row = document.getElementById("keyRow");
+  if (row) row.hidden = false;
+  const help = document.getElementById("keyHelp");
+  if (help) help.textContent = "This demo is hosted without an AI backend, so notes use the page's own text and re-checks use a plain text match. Paste your own Gemini API key for AI-written notes. The key is only sent to Google and is never stored in this file.";
+}
 
 let memoryKey = "";
 const getKey = () => ($("apiKey").value.trim() || memoryKey || "");
-const hasAI = () => !!AI_PROXY_URL || !!getKey();
+const hasAI = () => (!!AI_PROXY_URL && !proxyDown) || !!getKey();
 
 // =============== page ===============
 const $ = id => document.getElementById(id);
